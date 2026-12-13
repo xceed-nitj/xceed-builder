@@ -69,6 +69,19 @@ The same `run.js` runs in both places. Switching is configuration only.
 6. In XCEED, Super Admin → Dev Workspace → Settings: switch it on, choose
    GitHub Actions, check the builder repo name, save.
 
+7. Faster Tests (optional, recommended): `.github/workflows/prebuild.yml`
+   runs every 20 minutes and keeps three kinds of image in this repo's
+   package on ghcr.io: server `node_modules`, client `node_modules` (each
+   keyed by its `package.json` + `yarn.lock`), and the preview build of the
+   client for the latest main commit. A Test pulls what matches instead of
+   installing, and when the change touches nothing under `client/` it skips
+   the client build too. Nothing in them is private: npm packages, and the
+   client bundle the live site already serves. After the first run, open the
+   package (repo page → Packages) → Package settings → Change visibility →
+   **Public**; Test runs have no token and can only pull public images.
+   Until then, or whenever an image is missing, a Test builds everything
+   itself exactly as before. `PREBUILT_IMAGE=off` turns it off.
+
 Because the repo is public, its run logs are public. The workflow therefore
 throws away all output and shows only "job finished"; the real log goes to
 XCEED. `server/tests/unit/devwsBuilderWorkflow.test.js` in the XCEED repo
