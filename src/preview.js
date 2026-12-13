@@ -21,6 +21,7 @@ const os = require("os");
 const path = require("path");
 const { run, start, stop } = require("./exec");
 const { prepareChange } = require("./change");
+const prebuilt = require("./prebuilt");
 
 const IDLE_MS = 15 * 60 * 1000;
 const MAX_MS = 60 * 60 * 1000;
@@ -30,6 +31,63 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function portsFor(slot) {
   return { app: 18000 + slot * 10, proxy: 18001 + slot * 10, mongo: 27100 + slot };
+}
+
+// The preview's account, folder and environment for a slot. The prebuild
+// (prebuild.js) uses the same ones, so what it installs is byte for byte what
+// a preview would install, at the same path.
+function slotSetup(ctx, slot) {
+  const user = `xpreview${slot}`;
+  const appDir = path.join(os.tmpdir(), `devws-preview-${slot}`);
+  const userEnv = {
+    PATH: process.env.PATH,
+    HOME: `/home/${user}`,
+    PUPPETEER_SKIP_DOWNLOAD: "1",
+    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "1",
+    CI: "1",
+  };
+  const asUser = (cmd, args, cwd, extraEnv = {}, opts = {}) =>
+    run(cmd, args, { cwd, env: { ...userEnv, ...extraEnv }, asUser: user, log: ctx.log, timeoutMs: 20 * 60 * 1000, ...opts });
+  return { user, appDir, userEnv, asUser };
+}
+
+const YARN_INSTALL = ["install", "--frozen-lockfile", "--non-interactive", "--network-timeout", "600000"];
+
+function installDeps(asUser, appDir, part) {
+  return asUser("yarn", YARN_INSTALL, path.join(appDir, part));
+}
+
+function buildClient(asUser, appDir) {
+  return asUser("node", ["node_modules/vite/bin/vite.js", "build"], path.join(appDir, "client"), { VITE_PREVIEW: "1", NODE_ENV: "production" });
+}
+
+/**
+ * Fetches the prebuilt bundles this preview can use into appDir/.prebuilt
+ * (before the folder is handed to the preview account). Returns
+ * { server, client, dist } with the file of each one it got.
+ */
+async function fetchPrebuilt(ctx, appDir, mainSha, changedFiles) {
+  const image = prebuilt.imageRepo();
+  const got = {};
+  if (!image) return got;
+  const t = prebuilt.tags(appDir, mainSha);
+  const dir = path.join(appDir, ".prebuilt");
+  fs.mkdirSync(dir, { recursive: true });
+  const fetch1 = async (part, tag) => {
+    if (!tag) return false;
+    const file = path.join(dir, `${part}.tar`);
+    const t0 = Date.now();
+    const ok = await prebuilt.fetchBundle(ctx, image, tag, file);
+    ctx.log.line(ok ? `Fetched prebuilt ${part} in ${Math.round((Date.now() - t0) / 1000)}s` : `No prebuilt ${part} (${tag}); building it here`);
+    if (ok) got[part] = file;
+    return ok;
+  };
+  await fetch1("server", t.serverDeps);
+  if (prebuilt.touchesClient(changedFiles)) ctx.log.line("This change touches the client, so it is built here");
+  else await fetch1("dist", t.clientDist);
+  // Without a ready client, its dependencies at least.
+  if (!got.dist) await fetch1("client", t.clientDeps);
+  return got;
 }
 
 // Kills everything the preview account runs on this machine, and nothing in a
@@ -226,21 +284,11 @@ function copySourceDb(ctx, container, url, excludeCsv) {
 
 async function preview(ctx) {
   const { branch } = ctx.job.payload;
-  const { mainDir, changedFiles } = await prepareChange(ctx, { branch });
+  const { mainDir, mainSha, changedFiles } = await prepareChange(ctx, { branch });
 
-  const user = `xpreview${ctx.slot}`;
+  const { user, appDir, userEnv, asUser } = slotSetup(ctx, ctx.slot);
   const ports = portsFor(ctx.slot);
-  const appDir = path.join(os.tmpdir(), `devws-preview-${ctx.slot}`);
   const mongoName = `devws-mongo-${ctx.slot}`;
-  const userEnv = {
-    PATH: process.env.PATH,
-    HOME: `/home/${user}`,
-    PUPPETEER_SKIP_DOWNLOAD: "1",
-    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "1",
-    CI: "1",
-  };
-  const asUser = (cmd, args, cwd, extraEnv = {}, opts = {}) =>
-    run(cmd, args, { cwd, env: { ...userEnv, ...extraEnv }, asUser: user, log: ctx.log, timeoutMs: 20 * 60 * 1000, ...opts });
 
   let server = null;
   let tunnel = null;
@@ -264,17 +312,29 @@ async function preview(ctx) {
 
     ctx.log.line("Preparing the preview copy");
     fs.cpSync(mainDir, appDir, { recursive: true, filter: (p) => path.basename(p) !== ".git" });
-    await run("sudo", ["-n", "chown", "-R", `${user}:`, appDir], { log: ctx.log });
     await ctx.report({ phase: "building", changedFiles });
+    const ready = await fetchPrebuilt(ctx, appDir, mainSha, changedFiles);
+    await run("sudo", ["-n", "chown", "-R", `${user}:`, appDir], { log: ctx.log });
+    const unpack = (file, part) => asUser("tar", ["-xf", file, "-C", path.join(appDir, part)], appDir);
+    ctx.checkCancel();
 
-    ctx.log.line("Installing server dependencies");
-    await asUser("yarn", ["install", "--frozen-lockfile", "--non-interactive", "--network-timeout", "600000"], path.join(appDir, "server"));
+    if (ready.server) await unpack(ready.server, "server");
+    // With prebuilt modules yarn only confirms they match the lockfile (seconds).
+    ctx.log.line(ready.server ? "Checking the prebuilt server dependencies" : "Installing server dependencies");
+    await installDeps(asUser, appDir, "server");
     ctx.checkCancel();
-    ctx.log.line("Installing client dependencies");
-    await asUser("yarn", ["install", "--frozen-lockfile", "--non-interactive", "--network-timeout", "600000"], path.join(appDir, "client"));
-    ctx.checkCancel();
-    ctx.log.line("Building the client (no notebook runtimes, no source maps)");
-    await asUser("node", ["node_modules/vite/bin/vite.js", "build"], path.join(appDir, "client"), { VITE_PREVIEW: "1", NODE_ENV: "production" });
+    if (ready.dist) {
+      await unpack(ready.dist, "client");
+      ctx.log.line(`Using the prebuilt client of main ${mainSha.slice(0, 7)} (no client file changed)`);
+    } else {
+      if (ready.client) await unpack(ready.client, "client");
+      ctx.log.line(ready.client ? "Checking the prebuilt client dependencies" : "Installing client dependencies");
+      await installDeps(asUser, appDir, "client");
+      ctx.checkCancel();
+      ctx.log.line("Building the client (no notebook runtimes, no source maps)");
+      await buildClient(asUser, appDir);
+    }
+    await asUser("rm", ["-rf", path.join(appDir, ".prebuilt")], appDir);
     ctx.checkCancel();
 
     // From here on the preview account can reach nothing but this machine.
@@ -389,4 +449,7 @@ async function preview(ctx) {
   }
 }
 
-module.exports = { preview, startProxy, portsFor, firewallArgs, sourcePlan, copySourceDb, DEFAULT_EXCLUDE };
+module.exports = {
+  preview, startProxy, portsFor, firewallArgs, sourcePlan, copySourceDb, DEFAULT_EXCLUDE,
+  slotSetup, installDeps, buildClient, ensureUser, killAccount,
+};

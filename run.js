@@ -3,6 +3,9 @@
 //
 //   node run.js --job <id>   GitHub Actions: XCEED started this run for one job.
 //   node run.js --poll       A VM: keep asking XCEED for work, forever.
+//   node run.js --prebuild   Make the prebuilt images main is missing
+//                            (src/prebuilt.js). Needs ORG_TOKEN and
+//                            PREBUILT_PUSH_TOKEN; no XCEED.
 //
 // Moving from Actions to a VM changes nothing here: set DEVWS_RUNNER=poll in
 // XCEED and start `--poll` on the VM (see vm/setup.sh).
@@ -30,6 +33,8 @@ const { provision, sync, revoke } = require("./src/workspace");
 const { preview } = require("./src/preview");
 const { sendPr } = require("./src/pr");
 const { Stop } = require("./src/change");
+const { prebuild } = require("./src/prebuild");
+const { imageRepo } = require("./src/prebuilt");
 
 const HEARTBEAT_MS = 30 * 1000;
 const POLL_MS = 10 * 1000;
@@ -186,11 +191,46 @@ async function pollMode() {
   }
 }
 
+async function prebuildMode() {
+  const token = process.env.ORG_TOKEN;
+  const pushToken = process.env.PREBUILT_PUSH_TOKEN;
+  if (!token || !pushToken) throw new Error("ORG_TOKEN and PREBUILT_PUSH_TOKEN must be set");
+  const workdir = process.env.DEVWS_WORKDIR || path.join(os.tmpdir(), "devws");
+  const dir = path.join(workdir, "prebuild");
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // Kept in memory only: this may be a public log, and nothing reads it.
+  const log = new JobLog(null, [token, pushToken]);
+  const ctx = {
+    dir, log, token,
+    main: { repo: process.env.MAIN_REPO || "xceed-nitj/AMS-with-TimeTable", branch: process.env.MAIN_BRANCH || "main" },
+    gitBase: process.env.DEVWS_GIT_BASE || "https://github.com",
+    baseEnv: baseEnv(),
+  };
+  try {
+    const r = await prebuild(ctx, {
+      image: imageRepo(),
+      actor: process.env.GITHUB_ACTOR || "devws-builder",
+      pushToken,
+      sourceRepo: process.env.GITHUB_REPOSITORY,
+      slot: Number(process.env.DEVWS_SLOT) || 1,
+    });
+    // Counts only: names and hashes stay out of a public log.
+    console.log(`prebuild: ${r.built.length} built, ${r.had.length} already there`);
+    return "done";
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 if (require.main === module) {
   const args = process.argv.slice(2);
-  const main = args[0] === "--job" ? () => jobMode(args[1]) : args[0] === "--poll" ? pollMode : null;
+  const main = args[0] === "--job" ? () => jobMode(args[1])
+    : args[0] === "--poll" ? pollMode
+      : args[0] === "--prebuild" ? prebuildMode
+        : null;
   if (!main) {
-    console.error("Usage: node run.js --job <id> | --poll");
+    console.error("Usage: node run.js --job <id> | --poll | --prebuild");
     process.exit(2);
   }
   main()

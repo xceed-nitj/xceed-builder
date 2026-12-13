@@ -1,0 +1,49 @@
+# XCEED Dev Workspace: keeps the prebuilt images (src/prebuilt.js) up to date
+# with main, so a Test does not install and build the whole site every time.
+#
+# This repo is public, so these rules are deliberate (and checked by
+# server/tests/unit/devwsBuilderPrebuildWorkflow.test.js in the XCEED repo):
+#   - Triggers: a schedule (runs main of this repo only) and workflow_dispatch.
+#     No push / pull_request triggers, no inputs.
+#   - Builds only main of the XCEED repo, never a developer's change.
+#   - The only token permission is packages: write, to push the images.
+#   - run.js prints one line of counts; everything else is thrown away.
+#   - No artifacts, no caches.
+#
+# The images must be public for Test runs (which have no token) to pull them.
+# After the first run: the package's page on GitHub → Package settings →
+# Change visibility → Public. Until then Test builds everything as before.
+name: prebuild
+run-name: devws prebuild
+
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+
+permissions:
+  packages: write
+
+concurrency:
+  group: prebuild
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # ORG_TOKEN lives in the main-only builder environment (see job.yml).
+    environment: builder
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prebuild
+        env:
+          ORG_TOKEN: ${{ secrets.ORG_TOKEN }}
+          PREBUILT_PUSH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if node run.js --prebuild 2>/dev/null; then echo "prebuild finished"; else echo "prebuild did not finish"; exit 1; fi
