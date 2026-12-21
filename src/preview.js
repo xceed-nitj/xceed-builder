@@ -453,7 +453,7 @@ async function preview(ctx) {
 
     let reason = "";
     for (;;) {
-      await sleep(10000);
+      await sleep(2000); // local flags only; Stop arrives by heartbeat (run.js)
       if (ctx.cancelled) reason = "stopped";
       else if (exited !== null) reason = "crashed";
       else if (Date.now() - lastUse > IDLE_MS) reason = "idle";

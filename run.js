@@ -37,6 +37,9 @@ const { prebuild } = require("./src/prebuild");
 const { imageRepo } = require("./src/prebuilt");
 
 const HEARTBEAT_MS = 30 * 1000;
+// A live preview checks in more often, so Stop (and an admin's revoke) reaches
+// it in seconds instead of up to half a minute.
+const LIVE_HEARTBEAT_MS = 5 * 1000;
 const POLL_MS = 10 * 1000;
 const HANDLERS = { provision, sync, revoke, test: preview, pr: sendPr };
 
@@ -97,7 +100,16 @@ async function runJob({ claimed, client, cfg, slot, runnerId }) {
     }
   }
 
-  const timer = setInterval(beat, HEARTBEAT_MS);
+  let beating = true;
+  let timer = null;
+  const nextBeat = () => {
+    if (!beating) return;
+    timer = setTimeout(async () => {
+      await beat();
+      nextBeat();
+    }, ctx.partial.phase === "live" ? LIVE_HEARTBEAT_MS : HEARTBEAT_MS);
+  };
+  nextBeat();
   let outcome;
   try {
     log.line(`Job ${job.type} started on ${runnerId}`);
@@ -110,7 +122,8 @@ async function runJob({ claimed, client, cfg, slot, runnerId }) {
       outcome = { status: "failed", result: { error: err.message.slice(0, 500) } };
     }
   } finally {
-    clearInterval(timer);
+    beating = false;
+    clearTimeout(timer);
   }
 
   log.line(`Job ${job.type} ${outcome.status}`);
