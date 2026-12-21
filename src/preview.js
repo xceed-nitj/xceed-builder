@@ -243,7 +243,7 @@ const DEFAULT_EXCLUDE = [
   "mailoutboxes", "gpumetrics", "server_load_history", "server_process_metrics",
 ];
 
-function sourcePlan(url, excludeCsv = "") {
+function sourcePlan(url, excludeCsv = "", { cfgDir = "/tmp/devws-cfg", name = "devws-dump", legacy = false } = {}) {
   const m = String(url || "").match(/^mongodb(?:\+srv)?:\/\/[^/]+\/?([^?]*)/);
   if (!m) throw new Error("PREVIEW_SOURCE_MONGO_URL is not a mongodb:// or mongodb+srv:// address");
   const db = m[1] || "test";
@@ -253,8 +253,17 @@ function sourcePlan(url, excludeCsv = "") {
   return {
     db,
     dumpArgs: [
-      "run", "--rm", "-i", "-e", "SRC_URI", "mongo:7", "sh", "-c",
-      'exec mongodump --uri="$SRC_URI" --archive --gzip --quiet --readPreference=secondaryPreferred "$@"',
+      // Default: the address is in a file (mounted read-only), never on a
+      // command line. Another account on this machine can read every command
+      // line under /proc, and the preview account now builds while this runs.
+      // `legacy` is the old way (address in the environment, which mongodump
+      // puts on its own command line): only used after the build, when the
+      // preview account runs nothing, if the file way is refused.
+      ...(legacy
+        ? ["run", "--rm", "-i", "--name", name, "-e", "SRC_URI", "mongo:7", "sh", "-c",
+          'exec mongodump --uri="$SRC_URI" --archive --gzip --quiet --readPreference=secondaryPreferred "$@"']
+        : ["run", "--rm", "-i", "--name", name, "-v", `${cfgDir}:/cfg:ro`, "mongo:7", "sh", "-c",
+          'exec mongodump --config=/cfg/dump.yml --archive --gzip --quiet --readPreference=secondaryPreferred "$@"']),
       // mongodump has no --nsExclude (that is mongorestore's); it takes
       // --excludeCollection, which needs --db.
       // 300+ small collections, each a few round trips to Atlas: read many at
@@ -268,12 +277,19 @@ function sourcePlan(url, excludeCsv = "") {
   };
 }
 
+const dumpName = (slot) => `devws-dump-${slot}`;
+
 /** Streams the dump into the restore. Resolves with nothing; throws with the reason. */
-function copySourceDb(ctx, container, url, excludeCsv) {
+function copySourceDb(ctx, container, url, excludeCsv, slot = 1, legacy = false) {
   const { spawn } = require("child_process");
-  const plan = sourcePlan(url, excludeCsv);
+  // ctx.dir is private to the builder (0700); the file is 0600 inside it.
+  const cfgDir = fs.mkdtempSync(path.join(ctx.dir, "dumpcfg-"));
+  if (!legacy) fs.writeFileSync(path.join(cfgDir, "dump.yml"), `uri: ${JSON.stringify(String(url))}\n`, { mode: 0o600 });
+  const plan = sourcePlan(url, excludeCsv, { cfgDir, name: dumpName(slot), legacy });
+  const cleanupCfg = () => fs.rmSync(cfgDir, { recursive: true, force: true });
   return new Promise((resolve, reject) => {
-    const dump = spawn("docker", plan.dumpArgs, { env: { PATH: process.env.PATH, HOME: os.homedir(), SRC_URI: url }, stdio: ["ignore", "pipe", "pipe"] });
+    const fail = (err) => { cleanupCfg(); reject(err); };
+    const dump = spawn("docker", plan.dumpArgs, { env: { PATH: process.env.PATH, HOME: os.homedir(), ...(legacy ? { SRC_URI: url } : {}) }, stdio: ["ignore", "pipe", "pipe"] });
     const restore = spawn("docker", plan.restoreArgs(container), { env: { PATH: process.env.PATH, HOME: os.homedir() }, stdio: ["pipe", "pipe", "pipe"] });
     dump.stderr.on("data", (d) => ctx.log.write(d.toString()));
     restore.stdout.on("data", (d) => ctx.log.write(d.toString()));
@@ -282,10 +298,11 @@ function copySourceDb(ctx, container, url, excludeCsv) {
     const timer = setTimeout(() => { dump.kill("SIGKILL"); restore.kill("SIGKILL"); }, 15 * 60 * 1000);
     let dumpCode = null;
     dump.on("close", (code) => { dumpCode = code; });
-    dump.on("error", reject);
-    restore.on("error", reject);
+    dump.on("error", fail);
+    restore.on("error", fail);
     restore.on("close", (code) => {
       clearTimeout(timer);
+      cleanupCfg();
       if (dumpCode !== 0) return reject(new Error(`could not read the test database (mongodump exit ${dumpCode})`));
       if (code !== 0) return reject(new Error(`could not load the copy (mongorestore exit ${code})`));
       return resolve();
@@ -312,14 +329,53 @@ async function preview(ctx) {
     stop(server);
     if (proxy) proxy.close();
     await killAccount(ctx, user);
-    await run("docker", ["rm", "-f", mongoName], { check: false, log: ctx.log });
+    await run("docker", ["rm", "-f", mongoName, dumpName(ctx.slot)], { check: false, log: ctx.log });
     await unblockNetwork(ctx, user);
     await run("sudo", ["-n", "rm", "-rf", appDir], { check: false, log: ctx.log });
+  };
+
+  // Starts the throwaway database and fills it with a copy of the test
+  // database. Runs alongside the install and build: it reads from the shared
+  // database only (mongodump) and writes only into this preview's own
+  // container, and the address is in a file only this account can read.
+  const mongoUrl = `mongodb://127.0.0.1:${ports.mongo}/xceed_preview`;
+  const prepareDb = async () => {
+    ctx.log.line("Starting a throwaway database");
+    await run("docker", ["run", "-d", "--name", mongoName, "-p", `127.0.0.1:${ports.mongo}:27017`, "mongo:7"], { log: ctx.log });
+    const mongoUp = await waitFor(async () => {
+      const r = await run("docker", ["exec", mongoName, "mongosh", "--quiet", "--eval", "db.runCommand({ping:1}).ok"], { check: false, log: ctx.log });
+      // The image first runs a temporary server that only listens inside the
+      // container, so a ping from in there can pass before the real one is up
+      // on the published port. Wait for that port too, or the seed is refused.
+      return r.code === 0 && (await tcpOpen(ports.mongo));
+    }, 90000);
+    // Not --rm above on purpose: if the container dies, its exit code and logs
+    // are what explain it, and cleanup() removes it either way.
+    const dbState = await run("docker", ["inspect", "-f", "status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}", mongoName], { check: false, log: ctx.log });
+    if (!mongoUp || !/status=running/.test(String(dbState.stdout || ""))) {
+      await run("docker", ["logs", "--tail", "40", mongoName], { check: false, log: ctx.log });
+      await run("free", ["-m"], { check: false, log: ctx.log });
+      throw new Error("The preview database did not stay up. See the log for its last lines.");
+    }
+    const sourceUrl = process.env.PREVIEW_SOURCE_MONGO_URL;
+    if (!sourceUrl) return { dataSource: "made-up logins only", retryLegacy: false };
+    ctx.log.line("Copying the test database");
+    try {
+      const copyStart = Date.now();
+      await copySourceDb(ctx, mongoName, sourceUrl, process.env.PREVIEW_SOURCE_EXCLUDE, ctx.slot);
+      ctx.log.line(`Copied the test database in ${Math.round((Date.now() - copyStart) / 1000)}s`);
+      return { dataSource: "copy of the test database", retryLegacy: false };
+    } catch (err) {
+      ctx.log.line(`Test database copy failed (${err.message}); will retry once after the build`);
+      return { dataSource: "", retryLegacy: true };
+    }
   };
 
   try {
     await ensureUser(ctx, user);
     await cleanup(); // anything an earlier crashed run left in this slot
+    const dbReady = prepareDb();
+    dbReady.catch(() => {}); // if the build fails first, cleanup() ends it; the error is not lost, only not unhandled
 
     ctx.log.line("Preparing the preview copy");
     fs.cpSync(mainDir, appDir, { recursive: true, filter: (p) => path.basename(p) !== ".git" });
@@ -364,40 +420,20 @@ async function preview(ctx) {
     // From here on the preview account can reach nothing but this machine.
     await blockNetwork(ctx, user);
 
-    ctx.log.line("Starting a throwaway database");
-    await run("docker", ["run", "-d", "--name", mongoName, "-p", `127.0.0.1:${ports.mongo}:27017`, "mongo:7"], { log: ctx.log });
-    const mongoUrl = `mongodb://127.0.0.1:${ports.mongo}/xceed_preview`;
-    const mongoUp = await waitFor(async () => {
-      const r = await run("docker", ["exec", mongoName, "mongosh", "--quiet", "--eval", "db.runCommand({ping:1}).ok"], { check: false, log: ctx.log });
-      // The image first runs a temporary server that only listens inside the
-      // container, so a ping from in there can pass before the real one is up
-      // on the published port. Wait for that port too, or the seed is refused.
-      return r.code === 0 && (await tcpOpen(ports.mongo));
-    }, 90000);
-    // Not --rm above on purpose: if the container dies, its exit code and logs
-    // are what explain it, and cleanup() removes it either way.
-    const dbState = await run("docker", ["inspect", "-f", "status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}", mongoName], { check: false, log: ctx.log });
-    if (!mongoUp || !/status=running/.test(String(dbState.stdout || ""))) {
-      await run("docker", ["logs", "--tail", "40", mongoName], { check: false, log: ctx.log });
-      await run("free", ["-m"], { check: false, log: ctx.log });
-      throw new Error("The preview database did not stay up. See the log for its last lines.");
-    }
-
-    // A copy of the shared test database, when one is configured. Done while
-    // the preview account runs nothing (pkill below), since the address is
-    // briefly on a command line inside the dump container.
-    let dataSource = "made-up logins only";
-    const sourceUrl = process.env.PREVIEW_SOURCE_MONGO_URL;
-    if (sourceUrl) {
+    // Started and filled while the install and build ran (prepareDb). If the
+    // file way of passing the address was refused, copy once more the old way,
+    // now, while the preview account runs nothing.
+    const db = await dbReady;
+    let dataSource = db.dataSource;
+    if (db.retryLegacy) {
       await killAccount(ctx, user);
-      ctx.log.line("Copying the test database");
+      ctx.log.line("Copying the test database again, the other way");
       try {
-        const copyStart = Date.now();
-        await copySourceDb(ctx, mongoName, sourceUrl, process.env.PREVIEW_SOURCE_EXCLUDE);
-        ctx.log.line(`Copied the test database in ${Math.round((Date.now() - copyStart) / 1000)}s`);
+        const t = Date.now();
+        await copySourceDb(ctx, mongoName, process.env.PREVIEW_SOURCE_MONGO_URL, process.env.PREVIEW_SOURCE_EXCLUDE, ctx.slot, true);
+        ctx.log.line(`Copied the test database in ${Math.round((Date.now() - t) / 1000)}s`);
         dataSource = "copy of the test database";
       } catch (err) {
-        // Still useful without it: the made-up logins below always work.
         ctx.log.line(`Test database copy failed: ${err.message}. Continuing with made-up logins only.`);
         dataSource = `made-up logins only (test database copy failed: ${err.message})`;
       }
