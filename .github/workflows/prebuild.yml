@@ -10,9 +10,10 @@
 #   - run.js prints one line of counts; everything else is thrown away.
 #   - No artifacts, no caches.
 #
-# The images must be public for Test runs (which have no token) to pull them.
-# After the first run: the package's page on GitHub → Package settings →
-# Change visibility → Public. Until then Test builds everything as before.
+# The images can stay private: Test runs pull them with their own job token
+# (packages: read, see job.yml). The package must be linked to this repo (the
+# image label does that); if a Test still cannot pull, open the package's
+# settings → "Manage Actions access" and add this repo with Read.
 name: prebuild
 run-name: devws prebuild
 
