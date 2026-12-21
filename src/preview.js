@@ -85,11 +85,16 @@ async function fetchPrebuilt(ctx, appDir, mainSha, changedFiles) {
     return ok;
   };
   try {
-    await fetch1("server", t.serverDeps);
-    if (prebuilt.touchesClient(changedFiles)) ctx.log.line("This change touches the client, so it is built here");
-    else await fetch1("dist", t.clientDist);
-    // Without a ready client, its dependencies at least.
-    if (!got.dist) await fetch1("client", t.clientDeps);
+    // Pulled together: they are separate images and were waiting on each other.
+    const jobs = [fetch1("server", t.serverDeps)];
+    if (prebuilt.touchesClient(changedFiles)) {
+      ctx.log.line("This change touches the client, so it is built here");
+      jobs.push(fetch1("client", t.clientDeps));
+    } else {
+      // Without a ready client build, its dependencies at least.
+      jobs.push(fetch1("dist", t.clientDist).then((ok) => ok || fetch1("client", t.clientDeps)));
+    }
+    await Promise.all(jobs);
   } finally {
     await auth.done();
   }
@@ -324,18 +329,28 @@ async function preview(ctx) {
     const unpack = (file, part) => asUser("tar", ["-xf", file, "-C", path.join(appDir, part)], appDir);
     ctx.checkCancel();
 
-    if (ready.server) await unpack(ready.server, "server");
-    // With prebuilt modules yarn only confirms they match the lockfile (seconds).
-    ctx.log.line(ready.server ? "Checking the prebuilt server dependencies" : "Installing server dependencies");
-    await installDeps(asUser, appDir, "server");
+    // A prebuilt folder is picked by a hash of this exact package.json +
+    // yarn.lock + Node version (prebuilt.tags), so it is what `yarn install`
+    // would make. Running yarn anyway took about 25 s each, relinking everything.
+    if (ready.server) {
+      await unpack(ready.server, "server");
+      ctx.log.line("Using the prebuilt server dependencies (no install needed)");
+    } else {
+      ctx.log.line("Installing server dependencies");
+      await installDeps(asUser, appDir, "server");
+    }
     ctx.checkCancel();
     if (ready.dist) {
       await unpack(ready.dist, "client");
       ctx.log.line(`Using the prebuilt client of main ${mainSha.slice(0, 7)} (no client file changed)`);
     } else {
-      if (ready.client) await unpack(ready.client, "client");
-      ctx.log.line(ready.client ? "Checking the prebuilt client dependencies" : "Installing client dependencies");
-      await installDeps(asUser, appDir, "client");
+      if (ready.client) {
+        await unpack(ready.client, "client");
+        ctx.log.line("Using the prebuilt client dependencies (no install needed)");
+      } else {
+        ctx.log.line("Installing client dependencies");
+        await installDeps(asUser, appDir, "client");
+      }
       ctx.checkCancel();
       ctx.log.line("Building the client (no notebook runtimes, no source maps)");
       await buildClient(asUser, appDir);
