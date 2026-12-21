@@ -29,7 +29,7 @@ async function prebuild(ctx, { image, actor, pushToken, sourceRepo, slot = 1 }) 
   const mainDir = path.join(ctx.dir, "main");
   const { user, appDir, asUser } = slotSetup(ctx, slot);
   try {
-    const mainSha = await cloneMain(ctx, mainDir);
+    const mainSha = await cloneMain(ctx, mainDir, { skip: ["python-ml-service"] }); // only server and client are built
     const t = prebuilt.tags(mainDir, mainSha);
     const want = { server: t.serverDeps, client: t.clientDeps, dist: t.clientDist };
     const missing = {};

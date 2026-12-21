@@ -24,9 +24,31 @@ function git(ctx, args, opts = {}) {
   });
 }
 
-async function cloneMain(ctx, dir) {
+/**
+ * Shallow clone of main. `skip` lists top-level folders to leave out (for a
+ * Test or a prebuild, which never run python-ml-service: it is about 2 GB and
+ * 57,000 of main's 61,000 files). Their files are never downloaded or checked
+ * out; the rest is exactly main. If the lean clone fails for any reason, it
+ * falls back to the full clone, so a Test only ever costs time, not success.
+ */
+async function cloneMain(ctx, dir, { skip = [] } = {}) {
   const { repo, branch } = ctx.main;
-  await git(ctx, ["clone", "--depth", "1", "--branch", branch, "--no-tags", repoUrl(ctx, repo), dir]);
+  const url = repoUrl(ctx, repo);
+  const folders = skip.filter((d) => /^[A-Za-z0-9._-]+$/.test(d));
+  let lean = false;
+  if (folders.length) {
+    try {
+      await git(ctx, ["clone", "--depth", "1", "--filter=blob:none", "--no-checkout", "--branch", branch, "--no-tags", url, dir]);
+      await git(ctx, ["sparse-checkout", "set", "--no-cone", "/*", ...folders.map((d) => `!/${d}/`)], { cwd: dir });
+      await git(ctx, ["checkout", "-q"], { cwd: dir });
+      lean = true;
+      ctx.log.line(`Cloned main without ${folders.join(", ")}`);
+    } catch (err) {
+      ctx.log.line(`Lean clone failed (${String(err.message).slice(0, 120)}); cloning everything`);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  if (!lean) await git(ctx, ["clone", "--depth", "1", "--branch", branch, "--no-tags", url, dir]);
   const sha = (await git(ctx, ["rev-parse", "HEAD"], { cwd: dir })).stdout.trim();
   return sha;
 }
