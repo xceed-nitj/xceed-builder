@@ -69,9 +69,37 @@ function touchesClient(changedFiles) {
   return changedFiles.some((f) => f === "client" || String(f).startsWith("client/"));
 }
 
+/**
+ * Private images: when PREBUILT_PULL_TOKEN is set (a read-only token; in
+ * GitHub Actions, the job's own GITHUB_TOKEN with packages: read), logs in to
+ * the registry with it for the pulls that follow. The login lives in a private
+ * docker config folder of its own, so it never touches another job's pulls and
+ * is deleted by done(). Never throws: without a token, or if the login fails,
+ * pulls are anonymous (public images still work) and a missing image just
+ * means building here, as before.
+ * Returns { env, done }: pass env to exists / fetchBundle.
+ */
+async function pullLogin(ctx, image, env = process.env) {
+  const token = env.PREBUILT_PULL_TOKEN;
+  if (!token || !image) return { env: process.env, done: async () => {} };
+  let dir = null;
+  try {
+    dir = fs.mkdtempSync(path.join(ctx.dir, "docker-"));
+    const dockerEnv = { ...process.env, DOCKER_CONFIG: dir };
+    const user = env.PREBUILT_PULL_USER || env.GITHUB_ACTOR || "devws-builder";
+    const r = await run("docker", ["login", image.split("/")[0], "-u", user, "--password-stdin"], { env: dockerEnv, log: ctx.log, input: token, check: false });
+    if (r.code !== 0) throw new Error("login refused");
+    return { env: dockerEnv, done: async () => fs.rmSync(dir, { recursive: true, force: true }) };
+  } catch {
+    ctx.log.line("Could not log in to the image registry; pulling without a login");
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    return { env: process.env, done: async () => {} };
+  }
+}
+
 /** Whether image:tag exists in the registry. */
-async function exists(ctx, image, tag) {
-  const r = await run("docker", ["manifest", "inspect", `${image}:${tag}`], { check: false, log: null, timeoutMs: 60 * 1000 });
+async function exists(ctx, image, tag, env) {
+  const r = await run("docker", ["manifest", "inspect", `${image}:${tag}`], { env, check: false, log: null, timeoutMs: 60 * 1000 });
   return r.code === 0;
 }
 
@@ -80,24 +108,24 @@ async function exists(ctx, image, tag) {
  * throws) when the image is missing or anything goes wrong: the caller then
  * builds the usual way.
  */
-async function fetchBundle(ctx, image, tag, file) {
+async function fetchBundle(ctx, image, tag, file, env) {
   const ref = `${image}:${tag}`;
   const name = `devws-prebuilt-${crypto.randomBytes(4).toString("hex")}`;
   try {
-    const pulled = await run("docker", ["pull", "-q", ref], { check: false, log: ctx.log, timeoutMs: 10 * 60 * 1000 });
+    const pulled = await run("docker", ["pull", "-q", ref], { env, check: false, log: ctx.log, timeoutMs: 10 * 60 * 1000 });
     if (pulled.code !== 0) return false;
     // A scratch image has no program to run; create (never start) a container
     // just to copy the file out of it.
-    const made = await run("docker", ["create", "--name", name, ref, "/none"], { check: false, log: ctx.log });
+    const made = await run("docker", ["create", "--name", name, ref, "/none"], { env, check: false, log: ctx.log });
     if (made.code !== 0) return false;
-    const copied = await run("docker", ["cp", `${name}:${BUNDLE}`, file], { check: false, log: ctx.log, timeoutMs: 10 * 60 * 1000 });
+    const copied = await run("docker", ["cp", `${name}:${BUNDLE}`, file], { env, check: false, log: ctx.log, timeoutMs: 10 * 60 * 1000 });
     return copied.code === 0 && fs.existsSync(file);
   } catch {
     return false;
   } finally {
-    await run("docker", ["rm", "-f", name], { check: false, log: null }).catch(() => {});
+    await run("docker", ["rm", "-f", name], { env, check: false, log: null }).catch(() => {});
     // The image layers are no longer needed once the bundle is out.
-    await run("docker", ["rmi", ref], { check: false, log: null }).catch(() => {});
+    await run("docker", ["rmi", ref], { env, check: false, log: null }).catch(() => {});
   }
 }
 
@@ -119,4 +147,4 @@ async function pushBundle(ctx, image, tag, bundleFile, sourceRepo) {
   await run("docker", ["rmi", ref], { check: false, log: null });
 }
 
-module.exports = { imageRepo, depsHash, tags, touchesClient, exists, fetchBundle, pushBundle, BUNDLE };
+module.exports = { pullLogin, imageRepo, depsHash, tags, touchesClient, exists, fetchBundle, pushBundle, BUNDLE };

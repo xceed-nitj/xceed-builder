@@ -8,6 +8,8 @@
 #   - run.js prints nothing; its output is thrown away here as well. The job's
 #     log goes to XCEED only.
 #   - No artifacts, no caches.
+#   - The job's token may only READ packages (packages: read), to pull the
+#     prebuilt images while they are private. It is not given to previews.
 name: job
 run-name: devws job
 
@@ -29,6 +31,8 @@ jobs:
     # permission; without this, a workflow pushed to any other branch could
     # print ORG_TOKEN. Never add repository-level secrets.
     environment: builder
+    permissions:
+      packages: read
     runs-on: ubuntu-latest
     timeout-minutes: 100
     steps:
@@ -47,5 +51,7 @@ jobs:
           # Optional: previews get a copy of this (test) database. Only read from.
           PREVIEW_SOURCE_MONGO_URL: ${{ secrets.PREVIEW_SOURCE_MONGO_URL }}
           PREVIEW_SOURCE_EXCLUDE: ${{ secrets.PREVIEW_SOURCE_EXCLUDE }}
+          # Read-only pull of the (private) prebuilt images.
+          PREBUILT_PULL_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if node run.js --job "$JOB_ID" >/dev/null 2>&1; then echo "job finished"; else echo "job did not finish (details are in XCEED)"; exit 1; fi

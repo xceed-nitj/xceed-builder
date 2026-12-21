@@ -76,9 +76,12 @@ The same `run.js` runs in both places. Switching is configuration only.
    client for the latest main commit. A Test pulls what matches instead of
    installing, and when the change touches nothing under `client/` it skips
    the client build too. Nothing in them is private: npm packages, and the
-   client bundle the live site already serves. After the first run, open the
-   package (repo page → Packages) → Package settings → Change visibility →
-   **Public**; Test runs have no token and can only pull public images.
+   client bundle the live site already serves. The images can stay
+   **private**: each Test job pulls them with its own token (`packages: read`
+   in `job.yml`, handed to the builder as `PREBUILT_PULL_TOKEN`, never to
+   previews). If a Test logs "No prebuilt ...", open the package → Package
+   settings → *Manage Actions access* and add this repo with **Read**. (Making
+   the package public also works, where the organisation allows it.)
    Until then, or whenever an image is missing, a Test builds everything
    itself exactly as before. `PREBUILT_IMAGE=off` turns it off.
 

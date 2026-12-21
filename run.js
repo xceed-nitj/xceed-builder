@@ -68,7 +68,7 @@ async function runJob({ claimed, client, cfg, slot, runnerId }) {
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.chmodSync(cfg.workdir, 0o700);
-  const log = new JobLog(path.join(dir, "job.log"), [cfg.token, cfg.secret, process.env.PREVIEW_SOURCE_MONGO_URL]);
+  const log = new JobLog(path.join(dir, "job.log"), [cfg.token, cfg.secret, process.env.PREVIEW_SOURCE_MONGO_URL, process.env.PREBUILT_PULL_TOKEN]);
 
   const ctx = {
     job, assignment, main, dir, log, slot, runnerId,

@@ -73,20 +73,26 @@ async function fetchPrebuilt(ctx, appDir, mainSha, changedFiles) {
   const t = prebuilt.tags(appDir, mainSha);
   const dir = path.join(appDir, ".prebuilt");
   fs.mkdirSync(dir, { recursive: true });
+  // Private images: log in with PREBUILT_PULL_TOKEN (read-only) for these pulls only.
+  const auth = await prebuilt.pullLogin(ctx, image);
   const fetch1 = async (part, tag) => {
     if (!tag) return false;
     const file = path.join(dir, `${part}.tar`);
     const t0 = Date.now();
-    const ok = await prebuilt.fetchBundle(ctx, image, tag, file);
+    const ok = await prebuilt.fetchBundle(ctx, image, tag, file, auth.env);
     ctx.log.line(ok ? `Fetched prebuilt ${part} in ${Math.round((Date.now() - t0) / 1000)}s` : `No prebuilt ${part} (${tag}); building it here`);
     if (ok) got[part] = file;
     return ok;
   };
-  await fetch1("server", t.serverDeps);
-  if (prebuilt.touchesClient(changedFiles)) ctx.log.line("This change touches the client, so it is built here");
-  else await fetch1("dist", t.clientDist);
-  // Without a ready client, its dependencies at least.
-  if (!got.dist) await fetch1("client", t.clientDeps);
+  try {
+    await fetch1("server", t.serverDeps);
+    if (prebuilt.touchesClient(changedFiles)) ctx.log.line("This change touches the client, so it is built here");
+    else await fetch1("dist", t.clientDist);
+    // Without a ready client, its dependencies at least.
+    if (!got.dist) await fetch1("client", t.clientDeps);
+  } finally {
+    await auth.done();
+  }
   return got;
 }
 
