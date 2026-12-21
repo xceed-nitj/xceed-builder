@@ -295,7 +295,7 @@ function copySourceDb(ctx, container, url, excludeCsv) {
 
 async function preview(ctx) {
   const { branch } = ctx.job.payload;
-  const { mainDir, mainSha, changedFiles } = await prepareChange(ctx, { branch });
+  const { mainDir, mainSha, changedFiles } = await prepareChange(ctx, { branch, lean: true });
 
   const { user, appDir, userEnv, asUser } = slotSetup(ctx, ctx.slot);
   const ports = portsFor(ctx.slot);
@@ -323,6 +323,9 @@ async function preview(ctx) {
 
     ctx.log.line("Preparing the preview copy");
     fs.cpSync(mainDir, appDir, { recursive: true, filter: (p) => path.basename(p) !== ".git" });
+    // A lean clone leaves this out; an empty folder keeps any code that only
+    // builds its path from failing, and previews never run the ML service.
+    fs.mkdirSync(path.join(appDir, "python-ml-service"), { recursive: true });
     await ctx.report({ phase: "building", changedFiles });
     const ready = await fetchPrebuilt(ctx, appDir, mainSha, changedFiles);
     await run("sudo", ["-n", "chown", "-R", `${user}:`, appDir], { log: ctx.log });

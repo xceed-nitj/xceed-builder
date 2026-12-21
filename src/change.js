@@ -25,7 +25,10 @@ class Stop extends Error {
   }
 }
 
-async function prepareChange(ctx, { branch }) {
+// Folders a Test does not need (the ML service is not part of previews).
+const LEAN_SKIP = ["python-ml-service"];
+
+async function prepareChange(ctx, { branch, lean = false }) {
   const a = ctx.assignment;
   const wsDir = path.join(ctx.dir, "ws");
   const mainDir = path.join(ctx.dir, "main");
@@ -66,7 +69,9 @@ async function prepareChange(ctx, { branch }) {
   }
 
   ctx.log.line(`Applying ${changedFiles.length} file(s) onto the latest ${ctx.main.branch}`);
-  const mainSha = await cloneMain(ctx, mainDir);
+  // A change that touches a skipped folder needs it, so then clone everything.
+  const skip = lean ? LEAN_SKIP.filter((d) => !changedFiles.some((f) => f.startsWith(`${d}/`))) : [];
+  const mainSha = await cloneMain(ctx, mainDir, { skip });
   // The blobs the patch was made against, for the three-way merge.
   if (base.mainSha !== mainSha) {
     await git(ctx, ["fetch", "-q", "--depth", "1", "origin", base.mainSha], { cwd: mainDir });
